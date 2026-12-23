@@ -1,0 +1,6 @@
+source('01_process_data.R')
+source("02_nowcasting.R")       
+shiny::runApp()                
+rsconnect::connectCloudUser()   
+source("deploy.R")             
+#usethis::edit_r_environ()

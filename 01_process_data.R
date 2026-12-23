@@ -7,7 +7,7 @@ out_dir  <- "output"
 classi_keep <- c(1, 3)          # 1 = confirmado (laboratorial), 3 = provavel
 
 # Candidate names (lower case), in order of preference
-cols_uf     <- c("sg_uf_not", "sg_uf")   # state of notification, then residence
+cols_uf     <- c("sg_uf", "sg_uf_not")   # state of notification, then residence
 cols_report <- c("dt_notific")           # put "dt_digita" first if all files have it
 
 dir.create(out_dir, showWarnings = FALSE)

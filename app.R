@@ -3,11 +3,31 @@ library(shiny)
 library(bs4Dash)
 library(tidyverse)
 library(plotly)
+library(shinymanager)
+
+# Login #################################################################
+# User and password come from environment variables, never from this file
+app_user <- Sys.getenv("MPOX_USER")
+app_pass <- Sys.getenv("MPOX_PASSWORD")
+if (app_user == "" || app_pass == "")
+  stop("Define MPOX_USER and MPOX_PASSWORD (see .Renviron).")
+credentials <- data.frame(user = app_user, password = app_pass,
+                          stringsAsFactors = FALSE)
 
 meta <- readRDS("output/mpox_series.rds")
 nc   <- readRDS("output/mpox_nowcast.rds")
 if (nc$last_week != meta$last_week)
   stop("Nowcasting is out of date: run 02_nowcasting.R again.")
+if (!"engine" %in% names(nc$nowcast))
+  stop("output/mpox_nowcast.rds is from an older script: run 02_nowcasting.R again.")
+
+# Models available, with their labels and colors (line, 50% CI, 95% CI)
+eng_lab <- c(inla = "INLA", mgcv = "mgcv")
+eng_col <- list(
+  inla = c("#d66b00", "rgba(214,107,0,0.35)", "rgba(214,107,0,0.18)"),
+  mgcv = c("#00857a", "rgba(0,133,122,0.35)", "rgba(0,133,122,0.18)"))
+choices <- setNames(nc$engines, eng_lab[nc$engines])
+if (length(choices) > 1) choices <- c(choices, "Os dois" = "both")
 
 year_now <- 2026
 series   <- meta$series
@@ -34,6 +54,7 @@ ui <- bs4DashPage(
                  bs4ValueBoxOutput("vb_now", width = 4)),
                bs4Card(width = 12, title = textOutput("title_now", inline = TRUE),
                        collapsible = FALSE,
+                       radioButtons("engine", "Modelo", choices = choices, inline = TRUE),
                        uiOutput("msg"), plotlyOutput("p_now", height = 430),
                        footer = textOutput("note"))),
     bs4TabItem("serie",
@@ -43,10 +64,24 @@ ui <- bs4DashPage(
 )
 
 server <- function(input, output, session) {
-  s_uf   <- reactive(series %>% filter(uf == input$uf))
+  auth <- secure_server(check_credentials = check_credentials(credentials),
+                        timeout = 60)   # minutes without activity
+  
+  # No data leaves the server before login
+  s_uf   <- reactive({
+    req(auth$user, input$uf)
+    series %>% filter(uf == input$uf)
+  })
+  sel    <- reactive({
+    req(input$engine)
+    if (input$engine == "both") nc$engines else input$engine
+  })
   s_year <- reactive(s_uf() %>% filter(ano == year_now))
-  n_uf   <- reactive(nc$nowcast %>%
-                       filter(uf == input$uf, epiyear(week_start) == year_now))
+  n_uf   <- reactive({
+    req(auth$user, input$uf)
+    nc$nowcast %>% filter(uf == input$uf, engine %in% sel(),
+                          epiyear(week_start) == year_now)
+  })
   
   output$title_now    <- renderText(paste0("Casos por semana de início dos sintomas, ",
                                            input$uf, ", ", year_now))
@@ -62,35 +97,46 @@ server <- function(input, output, session) {
     icon = icon("file-medical"), color = "secondary"))
   output$vb_now <- renderbs4ValueBox({
     l <- n_uf() %>% filter(week_start == meta$last_week)
+    txt <- paste0(fmt(l$Median), " (", fmt(l$LI), " a ", fmt(l$LS), ")")
+    value <- if (nrow(l) == 0) h3("–") else if (nrow(l) == 1) h3(txt) else
+      # Same height as one h3, so the three boxes stay aligned
+      div(style = "font-size:1.15rem; font-weight:700; line-height:1.3; margin-bottom:.45rem",
+          lapply(seq_len(nrow(l)), function(i) div(paste0(eng_lab[l$engine[i]], ": ", txt[i]))))
     bs4ValueBox(
-      h3(if (nrow(l)) paste0(fmt(l$Median), " (", fmt(l$LI), " a ", fmt(l$LS), ")") else "–"),
-      paste0("Estimados na ", week_lab(meta$last_week), " (IC 95%)"),
+      value, paste0("Estimados na ", week_lab(meta$last_week), " (IC 95%)"),
       icon = icon("chart-line"), color = "warning")
   })
   
-  output$msg <- renderUI(if (nrow(n_uf()) == 0)
-    p(class = "text-muted",
-      paste0("Sem nowcasting para ", input$uf, ": menos de ", nc$min_cases,
-             " casos na janela do modelo, ou o ajuste falhou. ",
-             "O gráfico mostra só os casos notificados.")))
+  output$msg <- renderUI({
+    none <- setdiff(sel(), n_uf()$engine)
+    if (length(none) > 0) p(class = "text-muted",
+                            paste0("Sem nowcasting para ", input$uf, " (", paste(eng_lab[none], collapse = " e "),
+                                   "): menos de ", nc$min_cases, " casos na janela do modelo, ou estimativa instável."))
+  })
   
   output$p_now <- renderPlotly({
     s <- s_year(); n <- n_uf()
     validate(need(nrow(s) > 0, paste("Sem dados em", year_now)))
     p <- plot_ly()
-    if (nrow(n) > 0) p <- p %>%
-      add_ribbons(data = n, x = ~week_start, ymin = ~LI, ymax = ~LS, name = "IC 95%",
-                  line = list(width = 0), fillcolor = "rgba(214,107,0,0.18)",
-                  hoverinfo = "skip") %>%
-      add_ribbons(data = n, x = ~week_start, ymin = ~LIb, ymax = ~LSb, name = "IC 50%",
-                  line = list(width = 0), fillcolor = "rgba(214,107,0,0.35)",
-                  hoverinfo = "skip") %>%
-      add_trace(data = n, x = ~week_start, y = ~Median, type = "scatter",
-                mode = "lines+markers", name = "Nowcasting (mediana)",
-                line = list(color = "#d66b00", width = 2), marker = list(color = "#d66b00"),
-                hoverinfo = "text",
-                text = ~paste0(week_lab(week_start), "<br>Estimados: ", fmt(Median),
-                               " (", fmt(LI), " a ", fmt(LS), ")"))
+    for (e in unique(n$engine)) {
+      d <- n %>% filter(engine == e); k <- eng_col[[e]]; lab <- eng_lab[[e]]
+      p <- p %>%
+        add_ribbons(data = d, x = ~week_start, ymin = ~LI, ymax = ~LS,
+                    name = paste(lab, "IC 95%"), line = list(width = 0),
+                    fillcolor = k[3], hoverinfo = "skip")
+      # With both models, only the 95% interval, so the chart stays readable
+      if (length(sel()) == 1) p <- p %>%
+        add_ribbons(data = d, x = ~week_start, ymin = ~LIb, ymax = ~LSb,
+                    name = paste(lab, "IC 50%"), line = list(width = 0),
+                    fillcolor = k[2], hoverinfo = "skip")
+      p <- p %>%
+        add_trace(data = d, x = ~week_start, y = ~Median, type = "scatter",
+                  mode = "lines+markers", name = paste(lab, "mediana"),
+                  line = list(color = k[1], width = 2), marker = list(color = k[1]),
+                  hoverinfo = "text",
+                  text = paste0(week_lab(d$week_start), "<br>", lab, ": ", fmt(d$Median),
+                                " (", fmt(d$LI), " a ", fmt(d$LS), ")"))
+    }
     ticks <- s$week_start[s$semana %% 4 == 1]
     p %>%
       add_trace(data = s, x = ~week_start, y = ~casos, type = "scatter", mode = "lines",
@@ -107,7 +153,7 @@ server <- function(input, output, session) {
   output$note <- renderText(paste0(
     "Casos confirmados e prováveis. Dados até ", format(meta$last_report, "%d/%m/%Y"),
     "; última semana completa: ", week_lab(meta$last_week),
-    ". Modelo: nowcaster (", toupper(nc$engine), "), atraso máximo de ", nc$Dmax,
+    ". Modelo: nowcaster (", paste(eng_lab[sel()], collapse = " e "), "), atraso máximo de ", nc$Dmax,
     " semanas, janela de ", nc$wdw, " semanas."))
   
   output$p_series <- renderPlotly(
@@ -119,4 +165,4 @@ server <- function(input, output, session) {
       config(displaylogo = FALSE))
 }
 
-shinyApp(ui, server)
+shinyApp(secure_app(ui, language = "pt-BR"), server)
